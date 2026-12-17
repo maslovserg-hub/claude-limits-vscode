@@ -17,6 +17,7 @@
 - The version sent to the Codex app-server now comes from the extension itself instead of a hard-coded value
 
 ## [0.3.4]
+- Fixed RPC `-32603` failures caused by `account/read` workspace routing discovery: fetch usage directly and read the account label locally. If app-server usage requests fail, retry through system curl with credentials passed over stdin.
 - Fixed Codex limits getting stuck when responses take longer than 10 seconds: allow up to 60 seconds, avoid forced token refresh on each poll, and prevent overlapping requests.
 - Aligned service logo font metrics with VS Code icons.
 - Suppressed startup warnings for 30 seconds and retry Codex after 10 and 20 seconds; persistent failures still show a warning.

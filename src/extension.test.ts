@@ -4,6 +4,11 @@ import { EventEmitter } from 'events';
 const state = vi.hoisted(() => ({
   bars: true,
   fail: false,
+  accountError: false,
+  rateLimitsError: false,
+  codexToken: false,
+  curlFails: false,
+  curlConfig: '',
   limitsDelay: 0,
   requests: [] as any[],
   items: [] as any[],
@@ -41,7 +46,7 @@ vi.mock('fs', () => ({
     if (file.endsWith('kimi-code.json')) return JSON.stringify({ access_token: 'kimi-token', expires_at: state.kimiExpiresAt });
     if (file.endsWith('auth.json')) {
       const claims = Buffer.from(JSON.stringify({ name: 'Sergey', email: 'me@example.com' })).toString('base64url');
-      return JSON.stringify({ tokens: { id_token: `h.${claims}.s` } });
+      return JSON.stringify({ tokens: { id_token: `h.${claims}.s`, ...(state.codexToken ? { access_token: 'test-token', account_id: 'test-account' } : {}) } });
     }
     if (file.endsWith('limits.json')) return JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 30 } });
     if (file.endsWith('settings.json')) return state.settings;
@@ -52,14 +57,31 @@ vi.mock('child_process', () => ({ spawn: (executable: string) => {
   state.spawned.push(executable);
   const child = new EventEmitter() as any;
   child.stdout = new EventEmitter(); child.stdin = new EventEmitter(); child.kill = () => {};
+  if (executable === 'curl') {
+    child.stdin.end = (config: string) => {
+      state.curlConfig = config;
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from(state.curlFails ? '{}\n401' : JSON.stringify({ rate_limit: { primary_window: { used_percent: 72, limit_window_seconds: 18000 } } }) + '\n200'));
+        child.emit('close', 0);
+      });
+    };
+    return child;
+  }
   child.stdin.write = (line: string) => {
     const request = JSON.parse(line);
     if (!request.id) return;
     state.requests.push(request);
     const respond = () => {
       if (state.fail) { child.emit('error', { code: 'ENOENT' }); return; }
-      const result = request.id === 3 ? { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 300 } } }
-        : request.id === 2 ? { account: { type: 'chatgpt', email: 'me@example.com', planType: 'plus' } } : {};
+      if (request.method === 'account/read' && state.accountError) {
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ id: request.id, error: { code: -32603, message: 'workspace routing discovery timed out' } }) + '\n'));
+        return;
+      }
+      if (request.id === 3 && state.rateLimitsError) {
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ id: request.id, error: { code: -32603, message: 'failed to fetch codex rate limits' } }) + '\n'));
+        return;
+      }
+      const result = request.id === 3 ? { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 300 } } } : {};
       child.stdout.emit('data', Buffer.from(JSON.stringify({ id: request.id, result }) + '\n'));
     };
     if (request.id === 3 && state.limitsDelay) setTimeout(respond, state.limitsDelay);
@@ -78,8 +100,13 @@ vi.stubGlobal('fetch', fetchMock);
 import { activate } from './extension';
 
 describe('extension integration', () => {
-  beforeEach(() => { vi.useFakeTimers(); state.bars = true; state.fail = false; state.limitsDelay = 0; state.requests = []; state.items = []; state.spawned = [];
-    state.config = {}; state.missing = []; state.kimiExpiresAt = Date.now() / 1000 + 900; state.kimiStatus = 200; state.claudeToken = false; state.settings = '{}'; state.writes = []; fetchMock.mockClear(); });
+  beforeEach(() => {
+    vi.useFakeTimers(); state.bars = true; state.fail = false; state.accountError = false; state.rateLimitsError = false;
+    state.codexToken = false; state.curlFails = false; state.curlConfig = ''; state.limitsDelay = 0; state.requests = [];
+    state.items = []; state.spawned = []; state.config = {}; state.missing = [];
+    state.kimiExpiresAt = Date.now() / 1000 + 900; state.kimiStatus = 200; state.claudeToken = false;
+    state.settings = '{}'; state.writes = []; fetchMock.mockClear();
+  });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
   async function start() {
     activate({
@@ -101,7 +128,7 @@ describe('extension integration', () => {
     await vi.advanceTimersByTimeAsync(25000);
     expect(state.items[1].text).toContain('18%');
     expect(state.requests.filter(request => request.method === 'initialize')).toHaveLength(1);
-    expect(state.requests.find(request => request.method === 'account/read').params.refreshToken).toBe(false);
+    expect(state.requests.some(request => request.method === 'account/read')).toBe(false);
     await vi.advanceTimersByTimeAsync(5000);
     expect(state.items[1].tooltip).not.toContain('Request timed out');
   });
@@ -111,6 +138,36 @@ describe('extension integration', () => {
     await vi.advanceTimersByTimeAsync(60000);
     expect(state.items[1].tooltip).toContain('Request timed out');
     expect(state.requests.filter(request => request.method === 'initialize')).toHaveLength(1);
+  });
+  it('fetches limits without the account/read call that fails workspace routing discovery', async () => {
+    state.accountError = true;
+    await start();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(state.items[1].text).toContain('18%');
+    expect(state.items[1].text).not.toContain('$(warning)');
+    expect(state.requests.some(request => request.method === 'account/read')).toBe(false);
+    expect(state.requests.some(request => request.method === 'account/rateLimits/read')).toBe(true);
+  });
+  it('recovers from app-server network errors using curl with credentials on stdin', async () => {
+    state.rateLimitsError = true;
+    state.codexToken = true;
+    await start();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(state.items[1].text).toContain('72%');
+    expect(state.items[1].text).not.toContain('$(warning)');
+    expect(state.items[1].tooltip).not.toContain('RPC error');
+    expect(state.spawned).toContain('curl');
+    expect(state.curlConfig).toContain('Authorization: Bearer test-token');
+    expect(state.curlConfig).toContain('ChatGPT-Account-Id: test-account');
+  });
+  it('keeps a warning when both app-server and curl fail', async () => {
+    state.rateLimitsError = true;
+    state.codexToken = true;
+    state.curlFails = true;
+    await start();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(state.items[1].text).toContain('$(warning)');
+    expect(state.items[1].tooltip).toContain('RPC error -32603');
   });
   it('uses bundled Codex and toggles bars immediately for both services', async () => {
     await start();

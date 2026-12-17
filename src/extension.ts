@@ -62,8 +62,52 @@ function readLatestCodexLimits() {
   return null;
 }
 
-function fetchCodexLimits(onAccountLabel: (label: string) => void, onError: (error: string) => void): Promise<CodexLimitsData | null> {
-  return fetchCodexLimitsFromAppServer(onAccountLabel, onError);
+async function fetchCodexLimits(onAccountLabel: (label: string) => void, onError: (error: string) => void): Promise<CodexLimitsData | null> {
+  let appServerError = '';
+  const limits = await fetchCodexLimitsFromAppServer(onAccountLabel, error => { appServerError = error; });
+  if (limits) { onError(''); return limits; }
+  const fallback = await fetchCodexLimitsWithCurl();
+  onError(fallback ? '' : appServerError);
+  return fallback;
+}
+
+function fetchCodexLimitsWithCurl(): Promise<CodexLimitsData | null> {
+  return new Promise(resolve => {
+    let tokens: { access_token?: string; account_id?: string };
+    try {
+      tokens = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.codex', 'auth.json'), 'utf8'))?.tokens;
+      if (typeof tokens?.access_token !== 'string' || !tokens.access_token) { resolve(null); return; }
+    } catch { resolve(null); return; }
+
+    let settled = false;
+    let output = '';
+    const child = spawn('curl', ['-s', '--max-time', '15', '--retry', '1', '--retry-delay', '1', '--retry-all-errors', '--config', '-', '-w', '\n%{http_code}'], {
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const timer = setTimeout(() => { finish(null); try { child.kill(); } catch {} }, 35_000);
+    function finish(limits: CodexLimitsData | null): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(limits);
+    }
+    child.on('error', () => finish(null));
+    child.stdin.on('error', () => finish(null));
+    child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+    child.on('close', () => {
+      const cut = output.lastIndexOf('\n');
+      finish(output.slice(cut + 1).trim() === '200' ? parseCodexLimitsFromWhamUsage(output.slice(0, cut)) : null);
+    });
+    // Keep credentials out of process arguments and shell commands.
+    const config = [
+      'url = "https://chatgpt.com/backend-api/wham/usage"',
+      `header = ${JSON.stringify('Authorization: Bearer ' + tokens.access_token)}`,
+    ];
+    if (typeof tokens.account_id === 'string' && tokens.account_id) {
+      config.push(`header = ${JSON.stringify('ChatGPT-Account-Id: ' + tokens.account_id)}`);
+    }
+    child.stdin.end(config.join('\n') + '\n');
+  });
 }
 
 // Запасной источник аккаунта: app-server стал отвечать account: null, но логин лежит в ~/.codex/auth.json.
@@ -157,22 +201,13 @@ function fetchCodexLimitsFromAppServer(onAccountLabel: (label: string) => void, 
         if (!line) continue;
         try {
           const message = JSON.parse(line);
-          if (message.error && [1, 2, 3].includes(message.id)) {
+          if (message.error && [1, 3].includes(message.id)) {
             finish(null, 'RPC error ' + message.error.code);
             continue;
           }
           if (message.id === 1) {
             send({ method: 'initialized', params: {} });
-            send({ method: 'account/read', id: 2, params: { refreshToken: false } });
-          } else if (message.id === 2) {
-            const account = message.result?.account ?? message.result;
-            const email = typeof account?.email === 'string' ? account.email : '';
-            const name = typeof account?.displayName === 'string'
-              ? account.displayName
-              : typeof account?.name === 'string'
-                ? account.name
-                : '';
-            onAccountLabel(name && email ? `${name} (${email})` : email || name);
+            onAccountLabel(readCodexAccountLabel());
             send({ method: 'account/rateLimits/read', id: 3 });
           } else if (message.id === 3) {
             const limits = parseCodexLimitsFromAppServerRateLimits(message.result?.rateLimits);

@@ -54,9 +54,9 @@ If the stored data stops being updated, the indicator keeps the last known numbe
 
 The extension requests live rate-limit data from the local Codex app-server. If live data is temporarily unavailable, it can read the most recent rate-limit event from local Codex session logs.
 
-Codex requests allow up to 60 seconds for slow responses, reuse the current authentication without forcing a token refresh on each poll, and avoid overlapping requests.
+Codex requests allow up to 60 seconds for slow responses and avoid overlapping requests. Usage polling does not depend on the separate account lookup. If the app-server fails, the extension retries the usage endpoint through system `curl`, passing authentication through standard input.
 
-The signed-in Codex account shown in the tooltip (name and email) comes from the local `~/.codex/auth.json`; the app-server answer is used only as a fallback, because it returns the email without the name.
+The signed-in Codex account shown in the tooltip comes from the local `~/.codex/auth.json`.
 
 Only windows actually returned by Codex are displayed. For example, an account that exposes only a weekly limit shows only `Week` / `Неделя`.
 

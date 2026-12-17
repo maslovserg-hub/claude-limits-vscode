@@ -3,3 +3,6 @@ dist/
 *.vsix
 memory/temp/
 .worktrees/
+
+debug.log
+tmp/
